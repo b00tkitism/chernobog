@@ -34,7 +34,53 @@ bool deflatten_handler_t::detect(mbl_array_t *mba, deobf_ctx_t *ctx)
         return false;
 
     pattern_match::flatten_info_t info;
-    return pattern_match::detect_flatten_pattern(mba, &info);
+    if ( pattern_match::detect_flatten_pattern(mba, &info) ) {
+        return true;
+    }
+
+    // Fallback for jump-table/threaded-dispatch flatteners that do not use
+    // classic state constants. This is common on AArch64 where the dispatcher
+    // is implemented as a masked opcode load followed by an indirect branch.
+    bool has_indirect_dispatch = false;
+    for ( int i = 0; i < mba->qty && !has_indirect_dispatch; ++i ) {
+        mblock_t *blk = mba->get_mblock(i);
+        if ( !blk || !blk->tail ) {
+            continue;
+        }
+        if ( blk->tail->opcode == m_ijmp || blk->tail->opcode == m_jtbl ) {
+            has_indirect_dispatch = true;
+        }
+    }
+
+    if ( !has_indirect_dispatch ) {
+        return false;
+    }
+
+    func_t *pfn = get_func(mba->entry_ea);
+    if ( !pfn ) {
+        return false;
+    }
+
+    int large_switches = 0;
+    ea_t ea = pfn->start_ea;
+    while ( ea < pfn->end_ea ) {
+        switch_info_t si;
+        if ( get_switch_info(&si, ea) > 0 && si.get_jtable_size() >= 8 ) {
+            large_switches++;
+            if ( large_switches >= 1 ) {
+                deobf::log("[deflatten] Fallback jump-table/threaded dispatcher detected at %a\n",
+                          ea);
+                return true;
+            }
+        }
+
+        ea = next_head(ea, pfn->end_ea);
+        if ( ea == BADADDR ) {
+            break;
+        }
+    }
+
+    return false;
 }
 
 //--------------------------------------------------------------------------
@@ -291,6 +337,56 @@ static bool extract_index_from_mul(const minsn_t *mul_ins, mop_t *out_var)
     if ( !mul_ins || mul_ins->opcode != m_mul ) 
         return false;
 
+    auto unwrap_index_operand = [](const mop_t &op, mop_t *out, const auto &self) -> bool {
+        switch ( op.t ) {
+            case mop_S:
+            case mop_l:
+            case mop_r:
+                *out = op;
+                return true;
+
+            case mop_d:
+                if ( !op.d ) {
+                    return false;
+                }
+
+                // Common wrappers around dispatch indices:
+                //   xds/xdu(idx)
+                //   (idx & 0xff)
+                //   and nested combinations of the above
+                if ( op.d->opcode == m_xds || op.d->opcode == m_xdu ) {
+                    return self(op.d->l, out, self);
+                }
+
+                if ( op.d->opcode == m_and ) {
+                    const mop_t *candidate = nullptr;
+                    const mop_t *mask = nullptr;
+
+                    if ( op.d->l.t == mop_n ) {
+                        mask = &op.d->l;
+                        candidate = &op.d->r;
+                    } else if ( op.d->r.t == mop_n ) {
+                        mask = &op.d->r;
+                        candidate = &op.d->l;
+                    }
+
+                    if ( mask && candidate ) {
+                        uint64_t mask_val = mask->nnn->value;
+                        if ( mask_val == 0xff || mask_val == 0xffff ||
+                             mask_val == 0xf || mask_val == 0x1f )
+                        {
+                            return self(*candidate, out, self);
+                        }
+                    }
+                }
+
+                return false;
+
+            default:
+                return false;
+        }
+    };
+
     // Check if multiplying by 8 (pointer size for 64-bit)
     const mop_t *index_op = nullptr;
     if ( mul_ins->r.t == mop_n && mul_ins->r.nnn->value == 8 ) {
@@ -302,19 +398,7 @@ static bool extract_index_from_mul(const minsn_t *mul_ins, mop_t *out_var)
     if ( !index_op ) 
         return false;
 
-    // The index might be sign-extended (xds instruction)
-    if ( index_op->t == mop_d && index_op->d && index_op->d->opcode == m_xds ) {
-        *out_var = index_op->d->l;
-        return true;
-    }
-
-    // Or it might be a direct variable reference
-    if ( index_op->t == mop_S || index_op->t == mop_l || index_op->t == mop_r ) {
-        *out_var = *index_op;
-        return true;
-    }
-
-    return false;
+    return unwrap_index_operand(*index_op, out_var, unwrap_index_operand);
 }
 
 //--------------------------------------------------------------------------
